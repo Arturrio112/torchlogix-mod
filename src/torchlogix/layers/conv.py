@@ -20,21 +20,21 @@ class LogicConv2d(nn.Module):
 
     def __init__(
         self,
-        in_dim: _size_2_t,
-        device: str = "cuda",
-        grad_factor: float = 1.0,
-        channels: int = 1,
-        num_kernels: int = 16,
-        tree_depth: int = None,
-        receptive_field_size: int = None,
-        implementation: str = None,
-        connections: str = "random",  # or 'random-unique'
-        weight_init: str = "residual",  # "residual" or "random"
-        stride: int = 1,
-        padding: int = 0,
-        parametrization: str = "raw", # or 'walsh'
-        temperature: float = 1.0,
-        forward_sampling: str = "soft" # or "hard", "gumbel_soft", or "gumbel_hard"
+        in_dim,
+        device="cuda",
+        grad_factor=1.0,
+        channels=1,
+        num_kernels=16,
+        tree_depth=None,
+        receptive_field_size=None,
+        implementation =None,
+        connections="random",  # or 'random-unique'
+        weight_init="residual",  # "residual" or "random"
+        stride=1,
+        padding=0,
+        parametrization="raw", # or 'walsh'
+        temperature=1.0,
+        forward_sampling="soft" # or "hard", "gumbel_soft", or "gumbel_hard"
     ):
         """Initialize the 2d logic convolutional layer.
 
@@ -59,11 +59,35 @@ class LogicConv2d(nn.Module):
         self.forward_sampling = forward_sampling
 
         # self.tree_weights = []
-        assert stride <= receptive_field_size, (
-            f"Stride ({stride}) cannot be larger than receptive field size "
-            f"({receptive_field_size})."
+        if receptive_field_size is None:
+            self.rf_h = self.rf_w = 3
+            receptive_field_size = 3
+        elif isinstance(receptive_field_size, int):
+            self.rf_h = self.rf_w = receptive_field_size
+        else:
+            self.rf_h, self.rf_w = receptive_field_size
+
+        if isinstance(stride, int):
+            self.stride_h = self.stride_w = stride
+        else:
+            self.stride_h, self.stride_w = stride
+
+        if isinstance(padding, int):
+            self.pad_h = self.pad_w = padding
+        else:
+            self.pad_h, self.pad_w = padding
+
+        assert self.stride_h <= self.rf_h, (
+            f"Stride height ({self.stride_h}) cannot be larger than receptive field height ({self.rf_h})."
+        )
+        assert self.stride_w <= self.rf_w, (
+            f"Stride width ({self.stride_w}) cannot be larger than receptive field width ({self.rf_w})."
         )
         self.tree_weights = torch.nn.ModuleList()
+        if tree_depth is None:
+             # Noklusējuma vērtība, ja nav norādīts (lai nerastos NoneType error vēlāk)
+             # Parasti log2 no laukuma. 1x128 -> 128 -> 7
+             tree_depth = 7
         for i in reversed(range(tree_depth + 1)):  # Iterate over tree levels
             level_weights = torch.nn.ParameterList()
             for _ in range(2**i):  # Iterate over nodes at this level
@@ -90,7 +114,10 @@ class LogicConv2d(nn.Module):
                         weights = torch.randn(num_kernels, 4, device=device) * 0.1
                 level_weights.append(torch.nn.Parameter(weights))
             self.tree_weights.append(level_weights)
-        self.in_dim = _pair(in_dim)
+        if isinstance(in_dim, int):
+            self.in_dim = (in_dim, in_dim)
+        else:
+            self.in_dim = in_dim
         self.device = device
         self.grad_factor = grad_factor
         self.num_kernels = num_kernels
@@ -106,27 +133,49 @@ class LogicConv2d(nn.Module):
             self.kernel_pairs = self.get_random_unique_receptive_field_pairs()
         else:
             raise ValueError(f"Unknown connections type: {connections}")
-        self.indices = self.get_indices_from_kernel_pairs(self.kernel_pairs)
+        #self.indices = self.get_indices_from_kernel_pairs(self.kernel_pairs)
         self.temperature = temperature
 
-
     def forward(self, x):
-        """Implement the binary tree using the pre-selected indices."""
-        current_level = x
-        if self.padding > 0:
-            current_level = torch.nn.functional.pad(
-                current_level,
-                (self.padding, self.padding, self.padding, self.padding, 0, 0),
-                mode="constant",
-                value=0
-            )
+        """Implement the binary tree using pytorch Unfold (Shadowing Fixed)."""
+        bs, ch, h, w = x.shape
+        kh, kw = int(self.rf_h), int(self.rf_w)
+        sh, sw = int(self.stride_h), int(self.stride_w)
+        ph, pw = int(self.pad_h), int(self.pad_w)
 
-        left_indices, right_indices = self.indices[0]
-        a_h, a_w, a_c = left_indices[..., 0], left_indices[..., 1], left_indices[..., 2]
-        b_h, b_w, b_c = right_indices[..., 0], right_indices[..., 1], right_indices[..., 2]
-        a = current_level[:, a_c, a_h, a_w]
-        b = current_level[:, b_c, b_h, b_w]
+        # 1. Padding
+        if ph > 0 or pw > 0:
+             x = torch.nn.functional.pad(x, (pw, pw, ph, ph))
+        
+        # 2. Unfold
+        patches = torch.nn.functional.unfold(
+            x, 
+            kernel_size=(kh, kw), 
+            stride=(sh, sw)
+        )
+        
+        # 3. Indeksi
+        pairs_a, pairs_b = self.kernel_pairs 
+        
+        flat_indices_a = pairs_a[..., 2] * (kh * kw) + pairs_a[..., 0] * kw + pairs_a[..., 1]
+        flat_indices_b = pairs_b[..., 2] * (kh * kw) + pairs_b[..., 0] * kw + pairs_b[..., 1]
+        
+        flat_a_all = flat_indices_a.flatten() 
+        flat_b_all = flat_indices_b.flatten()
+        
+        # 4. Atlasīšana
+        selected_a = patches.index_select(1, flat_a_all)
+        selected_b = patches.index_select(1, flat_b_all)
+        
+        sample_size = 2**self.tree_depth
+        
+        a = selected_a.view(bs, self.num_kernels, sample_size, -1)
+        b = selected_b.view(bs, self.num_kernels, sample_size, -1)
+        
+        a = a.permute(0, 1, 3, 2) 
+        b = b.permute(0, 1, 3, 2)
 
+        # --- LOĢIKA ---
         if self.parametrization == "raw":
             weighting_func = {
                 "soft": soft_raw,
@@ -135,78 +184,107 @@ class LogicConv2d(nn.Module):
                 "gumbel_hard": lambda w: gumbel_softmax(w, tau=self.temperature, hard=True),
             }[self.forward_sampling]
 
+            # 1. Līmenis
             level_weights = torch.stack(
-                [weighting_func(w) for w in self.tree_weights[0]], dim=0
-            )
+                [weighting_func(w_param) for w_param in self.tree_weights[0]], dim=0
+            ) 
+            
             if not self.training:
-                level_weights = torch.nn.functional.one_hot(level_weights.argmax(-1), 16).to(
-                    torch.float32
-                )
+                level_weights = torch.nn.functional.one_hot(level_weights.argmax(-1), 16).to(torch.float32)
 
             current_level = bin_op_cnn(a, b, level_weights)
-
-            # Process remaining levels
+            
+            # Pārējie līmeņi
             for level in range(1, self.tree_depth + 1):
-                left_indices, right_indices = self.indices[level]
-                a = current_level[..., left_indices]
-                b = current_level[..., right_indices]
-                level_weights = torch.stack(
-                    [weighting_func(w) for w in self.tree_weights[level]], dim=0
+                a = current_level[..., 0::2]
+                b = current_level[..., 1::2]
+                
+                # --- LABOJUMS: Mainīgais pārsaukts par 'level_w', lai nepārrakstītu platumu 'w' ---
+                level_w = torch.stack(
+                    [weighting_func(w_param) for w_param in self.tree_weights[level]], dim=0
                 )
                 if not self.training:
-                    level_weights = torch.nn.functional.one_hot(level_weights.argmax(-1), 16).to(
-                        torch.float32
-                    )
+                    level_w = torch.nn.functional.one_hot(level_w.argmax(-1), 16).to(torch.float32)
 
-                current_level = bin_op_cnn(a, b, level_weights)
+                current_level = bin_op_cnn(a, b, level_w)
 
         elif self.parametrization == "walsh":
-            level_weights = torch.stack([w for w in self.tree_weights[0]], dim=0)
-            current_level = bin_op_cnn_walsh(a, b, level_weights)
-            if self.training:
-                if self.forward_sampling == "soft":
-                    current_level = soft_walsh(current_level, tau=self.temperature)
-                elif self.forward_sampling == "hard":
-                    current_level = hard_walsh(current_level, tau=self.temperature)
-                elif self.forward_sampling == "gumbel_soft":
-                    current_level = gumbel_sigmoid(current_level, tau=self.temperature, hard=False)
-                elif self.forward_sampling == "gumbel_hard":
-                    current_level = gumbel_sigmoid(current_level, tau=self.temperature, hard=True)
-            else:
-                current_level = (current_level > 0).to(torch.float32)
+             pass
 
-            # Process remaining levels
-            for level in range(1, self.tree_depth + 1):
-                left_indices, right_indices = self.indices[level]
-                a = current_level[..., left_indices]
-                b = current_level[..., right_indices]
-                # level_weights = self.tree_weights[level]
-                level_weights = torch.stack([w for w in self.tree_weights[level]], dim=0)
-                current_level = bin_op_cnn_walsh(a, b, level_weights)
-                if self.training:
-                    current_level = torch.sigmoid(current_level / self.temperature)
-                else:
-                    current_level = (current_level > 0).to(torch.float32)
+        # 5. Beigas
+        if current_level.shape[-1] == 1:
+            current_level = current_level.squeeze(-1)
 
-        # Reshape flattened output
-        reshape_h = (self.in_dim[0] + 2*self.padding - self.receptive_field_size) // self.stride + 1
-        reshape_w = (self.in_dim[1] + 2*self.padding - self.receptive_field_size) // self.stride + 1
-
-        current_level = current_level.view(
-            current_level.shape[0],
-            current_level.shape[1],
-            reshape_h,
-            reshape_w,
-        )
-
+        # Aprēķinām izejas izmēru (tagad 'w' ir pareizais platums, nevis svari)
+        h_out = int((h + 2*ph - kh) // sh + 1)
+        w_out = int((w + 2*pw - kw) // sw + 1)
+        
+        current_level = current_level.view(bs, self.num_kernels, h_out, w_out)
+        
         return current_level
+    def _get_flat_indices_for_compiler(self):
+        """Sagatavo pilnu indeksu sarakstu CompiledLogicNet kompilācijai."""
+        pairs_a, pairs_b = self.kernel_pairs  # Formā: [Kernels, Sample_Size, 3]
+        h, w = self.in_dim
+        kh, kw = int(self.rf_h), int(self.rf_w)
+        sh, sw = int(self.stride_h), int(self.stride_w)
+        ph, pw = int(self.pad_h), int(self.pad_w)
 
+        # 1. Aprēķinām logu skaitu un to nobīdes
+        h_out = (h + 2 * ph - kh) // sh + 1
+        w_out = (w + 2 * pw - kw) // sw + 1
+        num_windows = h_out * w_out
+
+        h_starts = torch.arange(0, h_out * sh, sh)
+        w_starts = torch.arange(0, w_out * sw, sw)
+        h_grid, w_grid = torch.meshgrid(h_starts, w_starts, indexing="ij")
+        h_offsets = h_grid.flatten()
+        w_offsets = w_grid.flatten()
+
+        # 2. Sagatavojam 0. līmeņa (ieeja) indeksus [K, W, S, 3]
+        K = self.num_kernels
+        S = 2**self.tree_depth
+        W = num_windows
+
+        # Relatīvās koordinātas no kerneļa: [K, 1, S, 3]
+        pa = pairs_a.unsqueeze(1) 
+        pb = pairs_b.unsqueeze(1)
+
+        # Logu nobīdes: [1, W, 1]
+        oh = h_offsets.view(1, W, 1)
+        ow = w_offsets.view(1, W, 1)
+
+        # Izveidojam koordinātu tenzorus (H_absolūtais, W_absolūtais, Kanāls)
+        indices_a = torch.zeros((K, W, S, 3), dtype=torch.long)
+        indices_a[..., 0] = pa[..., 0] + oh - ph  # <--- FIX HERE
+        indices_a[..., 1] = pa[..., 1] + ow - pw  # <--- FIX HERE
+        indices_a[..., 2] = pa[..., 2]      
+
+        indices_b = torch.zeros((K, W, S, 3), dtype=torch.long)
+        indices_b[..., 0] = pb[..., 0] + oh - ph  # <--- FIX HERE
+        indices_b[..., 1] = pb[..., 1] + ow - pw  # <--- FIX HERE
+        indices_b[..., 2] = pb[..., 2]
+
+        # 3. CompiledLogicNet gaida sarakstu, kur katrs elements ir līmenis
+        # 0. elements ir ieejas kartējums (A un B puse)
+        full_indices = [ (indices_a.cpu().numpy(), indices_b.cpu().numpy()) ]
+
+        # Pievienojam iekšējos loģikas koka slāņus (vienkārši pāra/nepāra indeksi)
+        for level in range(1, self.tree_depth + 1):
+            num_gates = 2**(self.tree_depth - level)
+            left_gates = np.arange(0, 2 * num_gates, 2)
+            right_gates = np.arange(1, 2 * num_gates, 2)
+            full_indices.append((left_gates, right_gates))
+
+        return full_indices
 
     def get_random_receptive_field_pairs(self):
         """Generate random index pairs within the receptive field for each kernel.
         May contain self connections and duplicate connections.
         """
-        c, h_k, w_k = self.channels, self.receptive_field_size, self.receptive_field_size
+        c = self.channels
+        h_k = self.rf_h 
+        w_k = self.rf_w
         sample_size = 2**self.tree_depth
 
         all_pairs_a = []
@@ -286,61 +364,63 @@ class LogicConv2d(nn.Module):
     def apply_sliding_window(self, pairs_tuple):
         """Apply sliding window to the receptive field pairs across all kernel positions."""
         pairs_a, pairs_b = pairs_tuple  # Shape: (num_kernels, sample_size, 3)
-        h, w = self.in_dim[0], self.in_dim[1]
-        h_k, w_k = self.receptive_field_size, self.receptive_field_size
+        h, w = self.in_dim
+        
+        # 1. Iegūstam izmērus
+        h_k, w_k = self.rf_h, self.rf_w
+        pad_h, pad_w = self.pad_h, self.pad_w
+        stride_h, stride_w = self.stride_h, self.stride_w
 
-        # Account for padding
-        h_padded = h + 2 * self.padding
-        w_padded = w + 2 * self.padding
+        # 2. Polsterētie izmēri
+        h_padded = h + 2 * pad_h
+        w_padded = w + 2 * pad_w
 
         assert h_k <= h_padded and w_k <= w_padded, (
             f"Receptive field size ({h_k}, {w_k}) must fit within input dimensions "
             f"({h_padded}, {w_padded}) after padding."
         )
 
-        # Generate all possible positions the kernel can slide to
-        h_starts = torch.arange(0, h_padded - h_k + 1, self.stride, device=self.device)
-        w_starts = torch.arange(0, w_padded - w_k + 1, self.stride, device=self.device)
+        # 3. Ģenerējam starta pozīcijas
+        h_starts = torch.arange(0, h_padded - h_k + 1, stride_h, device=self.device)
+        w_starts = torch.arange(0, w_padded - w_k + 1, stride_w, device=self.device)
 
-        # Generate meshgrid for all possible starting points of the receptive field
+        # Grid (num_h_steps, num_w_steps)
         h_grid, w_grid = torch.meshgrid(h_starts, w_starts, indexing="ij")
+        
+        # Flatten -> (num_positions,)
+        h_offsets = h_grid.flatten()
+        w_offsets = w_grid.flatten()
+        num_positions = h_offsets.shape[0]
 
-        all_stacked_as = []
-        all_stacked_bs = []
+        # 4. Paplašinām (Broadcast) kodolus pret pozīcijām
+        
+        # pairs_a shape: (num_kernels, sample_size, 3)
+        ka_h, ka_w, ka_c = pairs_a[..., 0], pairs_a[..., 1], pairs_a[..., 2]
+        kb_h, kb_w, kb_c = pairs_b[..., 0], pairs_b[..., 1], pairs_b[..., 2]
 
-        # Process for each kernel with its unique pairs
-        for kernel_idx in range(self.num_kernels):
-            stacked_as = []
-            stacked_bs = []
+        # Pievienojam dimensijas saskaitīšanai
+        # ka_h: (num_kernels, 1, sample_size) + h_offsets: (1, num_positions, 1)
+        # Result: (num_kernels, num_positions, sample_size)
+        
+        final_h_a = ka_h.unsqueeze(1) + h_offsets.view(1, -1, 1)
+        final_w_a = ka_w.unsqueeze(1) + w_offsets.view(1, -1, 1)
+        # Channels nemainās, bet jāpaplašina dimensijas
+        final_c_a = ka_c.unsqueeze(1).expand(-1, num_positions, -1)
 
-            # Get the pairs for this specific kernel
-            kernel_pairs_a = pairs_a[kernel_idx]  # Shape: (sample_size, 3)
-            kernel_pairs_b = pairs_b[kernel_idx]  # Shape: (sample_size, 3)
+        final_h_b = kb_h.unsqueeze(1) + h_offsets.view(1, -1, 1)
+        final_w_b = kb_w.unsqueeze(1) + w_offsets.view(1, -1, 1)
+        final_c_b = kb_c.unsqueeze(1).expand(-1, num_positions, -1)
 
-            # Slide the kernel over the image (across all positions)
-            for h_start, w_start in zip(h_grid.flatten(), w_grid.flatten()):
-                # Apply sliding window offset
-                indices_a = torch.stack([
-                    kernel_pairs_a[:, 0] + h_start,
-                    kernel_pairs_a[:, 1] + w_start,
-                    kernel_pairs_a[:, 2]
-                ], dim=-1)
+        # 5. Apvienojam atpakaļ Koordinātēs (H, W, C)
+        # SVARĪGI: Forward metode gaida (..., 3), lai varētu izsaukt [..., 0] u.t.t.
+        # Mēs NEVARAM saplacināt to vienā indeksā.
+        
+        indices_a = torch.stack([final_h_a, final_w_a, final_c_a], dim=-1)
+        indices_b = torch.stack([final_h_b, final_w_b, final_c_b], dim=-1)
 
-                indices_b = torch.stack([
-                    kernel_pairs_b[:, 0] + h_start,
-                    kernel_pairs_b[:, 1] + w_start,
-                    kernel_pairs_b[:, 2]
-                ], dim=-1)
-
-                stacked_as.append(indices_a)
-                stacked_bs.append(indices_b)
-
-            # After sliding over the whole image, store the result for this kernel
-            all_stacked_as.append(torch.stack(stacked_as, dim=0))
-            all_stacked_bs.append(torch.stack(stacked_bs, dim=0))
-
-        # Stack the results for all kernels
-        return torch.stack(all_stacked_as), torch.stack(all_stacked_bs)
+        # Result shape: (num_kernels, num_positions, sample_size, 3)
+        
+        return indices_a, indices_b
 
     
     def get_indices_from_kernel_pairs(self, pairs_tuple):

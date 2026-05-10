@@ -62,6 +62,7 @@ class CompiledLogicNet(torch.nn.Module):
         self.conv_layers = []
         self.pooling_layers = []
         self.linear_layers = []
+        self.groupsum_layers = []
         self.num_classes = None
         self.input_shape = input_shape
         self.layer_order = []
@@ -132,6 +133,15 @@ class CompiledLogicNet(torch.nn.Module):
                 if verbose:
                     print(f"Found Flatten layer")
             elif isinstance(layer, GroupSum):
+                # 1. Saglabājam datus, lai C ģenerators zinātu, ko ģenerēt
+                self.groupsum_layers.append({
+                    'k': layer.k,
+                    'tau': layer.tau,
+                    'beta': layer.beta
+                })
+                # 2. Pievienojam izpildes secībai ar pareizo indeksu
+                self.layer_order.append(('groupsum', len(self.groupsum_layers) - 1))
+                
                 if verbose:
                     print(f"Found GroupSum layer (tau={self.tau}, beta={self.beta}) with {layer.k} classes")
             else:
@@ -288,10 +298,12 @@ class CompiledLogicNet(torch.nn.Module):
                 conv_info = self.conv_layers[layer_idx]
                 if len(current_shape) == 3:  # (C, H, W)
                     c, h, w = current_shape
-                    h_out = ((h + 2 * conv_info['padding'] - conv_info['receptive_field_size'])
-                             // conv_info['stride']) + 1
-                    w_out = ((w + 2 * conv_info['padding'] - conv_info['receptive_field_size'])
-                             // conv_info['stride']) + 1
+                    pad = conv_info['padding'] if isinstance(conv_info['padding'], tuple) else (conv_info['padding'], conv_info['padding'])
+                    rf = conv_info['receptive_field_size'] if isinstance(conv_info['receptive_field_size'], tuple) else (conv_info['receptive_field_size'], conv_info['receptive_field_size'])
+                    stride = conv_info['stride'] if isinstance(conv_info['stride'], tuple) else (conv_info['stride'], conv_info['stride'])
+                    
+                    h_out = ((h + 2 * pad[0] - rf[0]) // stride[0]) + 1
+                    w_out = ((w + 2 * pad[1] - rf[1]) // stride[1]) + 1
                     output_shape = (conv_info['num_kernels'], h_out, w_out)
                     output_size = conv_info['num_kernels'] * h_out * w_out
                 elif len(current_shape) == 4: # (C, H, W, D)
@@ -311,10 +323,12 @@ class CompiledLogicNet(torch.nn.Module):
                 pool_info = self.pooling_layers[layer_idx]
                 if len(current_shape) == 3:  # (C, H, W)
                     c, h, w = current_shape
-                    h_out = ((h + 2 * pool_info['padding'] - pool_info['kernel_size']) 
-                             // pool_info['stride']) + 1
-                    w_out = ((w + 2 * pool_info['padding'] - pool_info['kernel_size']) 
-                             // pool_info['stride']) + 1
+                    pad = pool_info['padding'] if isinstance(pool_info['padding'], tuple) else (pool_info['padding'], pool_info['padding'])
+                    ks = pool_info['kernel_size'] if isinstance(pool_info['kernel_size'], tuple) else (pool_info['kernel_size'], pool_info['kernel_size'])
+                    stride = pool_info['stride'] if isinstance(pool_info['stride'], tuple) else (pool_info['stride'], pool_info['stride'])
+
+                    h_out = ((h + 2 * pad[0] - ks[0]) // stride[0]) + 1
+                    w_out = ((w + 2 * pad[1] - ks[1]) // stride[1]) + 1
                     output_shape = (c, h_out, w_out)
                     output_size = c * h_out * w_out
                 elif len(current_shape) == 4: # (C, H, W, D)
@@ -337,6 +351,12 @@ class CompiledLogicNet(torch.nn.Module):
                 else:
                     output_size = current_shape[0]
                     output_shape = current_shape
+            elif layer_type == 'groupsum':
+                # Izeja ir vienāda ar klašu skaitu (k)
+                # Mēs to varam paņemt no saglabātās info
+                info = self.groupsum_layers[layer_idx]
+                output_size = info['k']
+                output_shape = (output_size,)
 
             elif layer_type == 'linear':
                 layer_a, layer_b, layer_op = self.linear_layers[layer_idx]
@@ -353,25 +373,32 @@ class CompiledLogicNet(torch.nn.Module):
         code = []
         indices = conv_info['indices']
         tree_ops = conv_info['tree_operations']
-
+        
+        # Determine Input Dimensions for Boundary Checks
         if len(conv_info['in_dim']) == 2:
             conv_dim = 2
-            h_out = ((conv_info['in_dim'][0] + 2 * conv_info['padding'] - conv_info['receptive_field_size'])
-                    // conv_info['stride']) + 1
-            w_out = ((conv_info['in_dim'][1] + 2 * conv_info['padding'] - conv_info['receptive_field_size'])
-                    // conv_info['stride']) + 1
+            in_h, in_w = conv_info['in_dim']
+            pad = conv_info['padding'] if isinstance(conv_info['padding'], tuple) else (conv_info['padding'], conv_info['padding'])
+            rf = conv_info['receptive_field_size'] if isinstance(conv_info['receptive_field_size'], tuple) else (conv_info['receptive_field_size'], conv_info['receptive_field_size'])
+            stride = conv_info['stride'] if isinstance(conv_info['stride'], tuple) else (conv_info['stride'], conv_info['stride'])
+
+            h_out = ((in_h + 2 * pad[0] - rf[0]) // stride[0]) + 1
+            w_out = ((in_w + 2 * pad[1] - rf[1]) // stride[1]) + 1
         elif len(conv_info['in_dim']) == 3:
             conv_dim = 3
-            h_out = ((conv_info['in_dim'][0] + 2 * conv_info['padding'] - conv_info['receptive_field_size'][0])
+            in_h, in_w, in_d = conv_info['in_dim']
+            h_out = ((in_h + 2 * conv_info['padding'] - conv_info['receptive_field_size'][0])
                     // conv_info['stride']) + 1
-            w_out = ((conv_info['in_dim'][1] + 2 * conv_info['padding'] - conv_info['receptive_field_size'][1])
+            w_out = ((in_w + 2 * conv_info['padding'] - conv_info['receptive_field_size'][1])
                     // conv_info['stride']) + 1
-            d_out = ((conv_info['in_dim'][2] + 2 * conv_info['padding'] - conv_info['receptive_field_size'][2])
+            d_out = ((in_d + 2 * conv_info['padding'] - conv_info['receptive_field_size'][2])
                     // conv_info['stride']) + 1
         else:
             raise ValueError(f"Conv layer expects 3D or 4D input, got {len(conv_info['in_dim'])}")
 
         code.append(f"\t// Convolutional layer {layer_name}")
+        
+        zero_literal = BITS_TO_ZERO_LITERAL[self.num_bits]
 
         for kernel_idx in range(conv_info['num_kernels']):
             iter_range = h_out * w_out
@@ -388,57 +415,50 @@ class CompiledLogicNet(torch.nn.Module):
                     if conv_dim == 2:
                         left_h, left_w, left_c = left_indices[gate_idx]
                         right_h, right_w, right_c = right_indices[gate_idx]
+                        
+                        # --- FIX: Boundary Checks ---
+                        left_valid = (0 <= left_h < in_h) and (0 <= left_w < in_w)
+                        right_valid = (0 <= right_h < in_h) and (0 <= right_w < in_w)
                     else:
                         left_h, left_w, left_d, left_c = left_indices[gate_idx]
                         right_h, right_w, right_d, right_c = right_indices[gate_idx]
+                        
+                        # --- FIX: Boundary Checks (3D) ---
+                        left_valid = (0 <= left_h < in_h) and (0 <= left_w < in_w) and (0 <= left_d < in_d)
+                        right_valid = (0 <= right_h < in_h) and (0 <= right_w < in_w) and (0 <= right_d < in_d)
 
                     gate_op = tree_ops[0][gate_idx][kernel_idx]
-
-                    # Determine input source
                     prev_layer_name = self._get_previous_layer_name(layer_name)
-                    if prev_layer_name == "inp":
-                        if conv_dim==2:
-                            left_var = (
-                                f"inp[{left_c} * {conv_info['in_dim'][0]} * {conv_info['in_dim'][1]} + "
-                                f"{left_h} * {conv_info['in_dim'][1]} + {left_w}]"
-                            )
-                            right_var = (
-                                f"inp[{right_c} * {conv_info['in_dim'][0]} * {conv_info['in_dim'][1]} + "
-                                f"{right_h} * {conv_info['in_dim'][1]} + {right_w}]"
-                            )
-                        else:
-                            left_var = (
-                                f"inp[{left_c} * {conv_info['in_dim'][0]} * {conv_info['in_dim'][1]} * {conv_info['in_dim'][2]} + "
-                                f"{left_h} * {conv_info['in_dim'][1]} * {conv_info['in_dim'][2]} + "
-                                f"{left_w} * {conv_info['in_dim'][2]} + {left_d}]"
-                            )
-                            right_var = (
-                                f"inp[{right_c} * {conv_info['in_dim'][0]} * {conv_info['in_dim'][1]} * {conv_info['in_dim'][2]} + "
-                                f"{right_h} * {conv_info['in_dim'][1]} * {conv_info['in_dim'][2]} + "
-                                f"{right_w} * {conv_info['in_dim'][2]} + {right_d}]"
-                            )
-                    else:
-                        if conv_dim == 2:
-                            left_var = (
-                                f"layer_{prev_layer_name}_out[{left_c} * {conv_info['in_dim'][0]} * {conv_info['in_dim'][1]} + "
-                                f"{left_h} * {conv_info['in_dim'][1]} + {left_w}]"
-                            )
-                            right_var = (
-                                f"layer_{prev_layer_name}_out[{right_c} * {conv_info['in_dim'][0]} * {conv_info['in_dim'][1]} + "
-                                f"{right_h} * {conv_info['in_dim'][1]} + {right_w}]"
-                            )
-                        else:
-                            left_var = (
-                                f"layer_{prev_layer_name}_out[{left_c} * {conv_info['in_dim'][0]} * {conv_info['in_dim'][1]} * {conv_info['in_dim'][2]} + "
-                                f"{left_h} * {conv_info['in_dim'][1]} * {conv_info['in_dim'][2]} + "
-                                f"{left_w} * {conv_info['in_dim'][2]} + {left_d}]"
-                            )
-                            right_var = (
-                                f"layer_{prev_layer_name}_out[{right_c} * {conv_info['in_dim'][0]} * {conv_info['in_dim'][1]} * {conv_info['in_dim'][2]} + "
-                                f"{right_h} * {conv_info['in_dim'][1]} * {conv_info['in_dim'][2]} + "
-                                f"{right_w} * {conv_info['in_dim'][2]} + {right_d}]"
-                            )
 
+                    # --- LEFT OPERAND GENERATION ---
+                    if not left_valid:
+                        left_var = zero_literal # Padding
+                    else:
+                        if prev_layer_name == "inp":
+                            if conv_dim==2:
+                                left_var = f"inp[{left_c} * {in_h} * {in_w} + {left_h} * {in_w} + {left_w}]"
+                            else:
+                                left_var = f"inp[{left_c} * {in_h} * {in_w} * {in_d} + {left_h} * {in_w} * {in_d} + {left_w} * {in_d} + {left_d}]"
+                        else:
+                            if conv_dim == 2:
+                                left_var = f"layer_{prev_layer_name}_out[{left_c} * {in_h} * {in_w} + {left_h} * {in_w} + {left_w}]"
+                            else:
+                                left_var = f"layer_{prev_layer_name}_out[{left_c} * {in_h} * {in_w} * {in_d} + {left_h} * {in_w} * {in_d} + {left_w} * {in_d} + {left_d}]"
+
+                    # --- RIGHT OPERAND GENERATION ---
+                    if not right_valid:
+                        right_var = zero_literal # Padding
+                    else:
+                        if prev_layer_name == "inp":
+                            if conv_dim==2:
+                                right_var = f"inp[{right_c} * {in_h} * {in_w} + {right_h} * {in_w} + {right_w}]"
+                            else:
+                                right_var = f"inp[{right_c} * {in_h} * {in_w} * {in_d} + {right_h} * {in_w} * {in_d} + {right_w} * {in_d} + {right_d}]"
+                        else:
+                            if conv_dim == 2:
+                                right_var = f"layer_{prev_layer_name}_out[{right_c} * {in_h} * {in_w} + {right_h} * {in_w} + {right_w}]"
+                            else:
+                                right_var = f"layer_{prev_layer_name}_out[{right_c} * {in_h} * {in_w} * {in_d} + {right_h} * {in_w} * {in_d} + {right_w} * {in_d} + {right_d}]"
 
                     var_name = f"conv_{layer_name}_k{kernel_idx}_p{pos_idx}_l0_g{gate_idx}"
                     code.append(
@@ -446,7 +466,7 @@ class CompiledLogicNet(torch.nn.Module):
                         f"{self.get_gate_code(left_var, right_var, gate_op)};"
                     )
 
-                # Process remaining tree levels
+                # Process remaining tree levels (Logic unchanged here)
                 for level in range(1, conv_info['tree_depth'] + 1):
                     level_indices = indices[level]
                     left_gate_indices = level_indices[0]
@@ -456,9 +476,7 @@ class CompiledLogicNet(torch.nn.Module):
                     for gate_idx in range(num_gates):
                         left_idx = left_gate_indices[gate_idx]
                         right_idx = right_gate_indices[gate_idx]
-
                         gate_op = tree_ops[level][gate_idx][kernel_idx]
-
                         left_var = f"conv_{layer_name}_k{kernel_idx}_p{pos_idx}_l{level-1}_g{left_idx}"
                         right_var = f"conv_{layer_name}_k{kernel_idx}_p{pos_idx}_l{level-1}_g{right_idx}"
 
@@ -477,7 +495,6 @@ class CompiledLogicNet(torch.nn.Module):
                                 f"\tconst {BITS_TO_DTYPE[self.num_bits]} {var_name} = "
                                 f"{self.get_gate_code(left_var, right_var, gate_op)};"
                             )
-
         return code
 
     def _get_pooling_layer_code(self, pool_info: Dict[str, Any], layer_name: str, input_shape: tuple) -> List[str]:
@@ -493,15 +510,27 @@ class CompiledLogicNet(torch.nn.Module):
         else:
             raise ValueError(f"Pool layer expects 3D or 4D input, got {len(input_shape)}D")
 
-        kernel_size = pool_info['kernel_size']
-        stride = pool_info['stride']
-        padding = pool_info['padding']
+        # --- FIX: Handle Tuples (Unpacking) ---
+        # Pārliecināmies, ka ks, stride un pad ir tuples, lai varam indeksēt [0] un [1]
+        
+        raw_ks = pool_info['kernel_size']
+        ks = raw_ks if isinstance(raw_ks, tuple) else (raw_ks, raw_ks, raw_ks) # Safe padding for 3D
+        if len(ks) < 3: ks = ks + (ks[-1],) * (3 - len(ks))
+
+        raw_str = pool_info['stride']
+        stride = raw_str if isinstance(raw_str, tuple) else (raw_str, raw_str, raw_str)
+        if len(stride) < 3: stride = stride + (stride[-1],) * (3 - len(stride))
+
+        raw_pad = pool_info['padding']
+        pad = raw_pad if isinstance(raw_pad, tuple) else (raw_pad, raw_pad, raw_pad)
+        if len(pad) < 3: pad = pad + (pad[-1],) * (3 - len(pad))
 
         # Calculate output dimensions
-        out_h = ((in_h + 2 * padding - kernel_size) // stride) + 1
-        out_w = ((in_w + 2 * padding - kernel_size) // stride) + 1
+        out_h = ((in_h + 2 * pad[0] - ks[0]) // stride[0]) + 1
+        out_w = ((in_w + 2 * pad[1] - ks[1]) // stride[1]) + 1
+        
         if pool_dim==3:
-            out_d = ((in_d + 2 * padding - kernel_size) // stride) + 1
+            out_d = ((in_d + 2 * pad[2] - ks[2]) // stride[2]) + 1
 
         code.append(f"\t// Max pooling layer {layer_name}")
         if pool_dim==2:
@@ -509,18 +538,20 @@ class CompiledLogicNet(torch.nn.Module):
         else:
             code.append(f"\t// Input: {channels}x{in_h}x{in_w}x{in_d}, Output: {channels}x{out_h}x{out_w}x{out_d}")
 
-        # Generate pooling code for each channel and output position
         prev_layer_name = self._get_previous_layer_name(layer_name)
 
         for c in range(channels):
             if pool_dim==2:
                 for out_y in range(out_h):
                     for out_x in range(out_w):
-                        # Calculate input region for this output position
-                        in_y_start = out_y * stride - padding
-                        in_x_start = out_x * stride - padding
-                        in_y_end = min(in_y_start + kernel_size, in_h)
-                        in_x_end = min(in_x_start + kernel_size, in_w)
+                        # --- FIX: Izmantojam indeksētos parametrus (ks[0] utt) ---
+                        in_y_start = out_y * stride[0] - pad[0]
+                        in_x_start = out_x * stride[1] - pad[1]
+                        
+                        # Šeit bija kļūda - tagad izmantojam ks[0] un ks[1]
+                        in_y_end = min(in_y_start + ks[0], in_h)
+                        in_x_end = min(in_x_start + ks[1], in_w)
+                        
                         in_y_start = max(in_y_start, 0)
                         in_x_start = max(in_x_start, 0)
 
@@ -533,11 +564,11 @@ class CompiledLogicNet(torch.nn.Module):
                         else:
                             code.append(f"\tlayer_{layer_name}_out[{output_idx}] = layer_{prev_layer_name}_out[{first_input_idx}];")
 
-                        # Compare with remaining inputs in the kernel window (max pooling using OR)
+                        # Compare with remaining inputs
                         for ky in range(in_y_start, in_y_end):
                             for kx in range(in_x_start, in_x_end):
                                 if ky == in_y_start and kx == in_x_start:
-                                    continue  # Skip first element (already initialized)
+                                    continue 
 
                                 input_idx = c * in_h * in_w + ky * in_w + kx
                                 if prev_layer_name == "inp":
@@ -545,19 +576,20 @@ class CompiledLogicNet(torch.nn.Module):
                                 else:
                                     input_var = f"layer_{prev_layer_name}_out[{input_idx}]"
 
-                                # Max operation using bitwise OR (since we're working with binary values)
                                 code.append(f"\tlayer_{layer_name}_out[{output_idx}] |= {input_var};")
             else:
+                # 3D gadījums (ja nu nākotnē vajadzēs)
                 for out_z in range(out_h):
                     for out_y in range(out_w):
                         for out_x in range(out_d):
-                            # Calculate input region for this output position
-                            in_z_start = out_z * stride - padding
-                            in_y_start = out_y * stride - padding
-                            in_x_start = out_x * stride - padding
-                            in_z_end = min(in_z_start + kernel_size, in_h)
-                            in_y_end = min(in_y_start + kernel_size, in_w)
-                            in_x_end = min(in_x_start + kernel_size, in_d)
+                            in_z_start = out_z * stride[0] - pad[0]
+                            in_y_start = out_y * stride[1] - pad[1]
+                            in_x_start = out_x * stride[2] - pad[2]
+                            
+                            in_z_end = min(in_z_start + ks[0], in_h)
+                            in_y_end = min(in_y_start + ks[1], in_w)
+                            in_x_end = min(in_x_start + ks[2], in_d)
+                            
                             in_z_start = max(in_z_start, 0)
                             in_y_start = max(in_y_start, 0)
                             in_x_start = max(in_x_start, 0)
@@ -569,24 +601,23 @@ class CompiledLogicNet(torch.nn.Module):
                                 + out_x
                              )
 
-                            # Initialize with first valid input
                             first_input_idx = (
                                 c * in_h * in_w * in_d
                                 + in_z_start * in_w * in_d
                                 + in_y_start * in_d
                                 + in_x_start
                             )
+                            
                             if prev_layer_name == "inp":
                                 code.append(f"\tlayer_{layer_name}_out[{output_idx}] = inp[{first_input_idx}];")
                             else:
                                 code.append(f"\tlayer_{layer_name}_out[{output_idx}] = layer_{prev_layer_name}_out[{first_input_idx}];")
 
-                            # Compare with remaining inputs in the kernel window (max pooling using OR)
                             for kz in range(in_z_start, in_z_end):
                                 for ky in range(in_y_start, in_y_end):
                                     for kx in range(in_x_start, in_x_end):
                                         if (ky == in_y_start and kx == in_x_start) and kz == in_z_start:
-                                            continue  # Skip first element (already initialized)
+                                            continue 
 
                                         input_idx = (
                                             c * in_h * in_w * in_d
@@ -599,7 +630,6 @@ class CompiledLogicNet(torch.nn.Module):
                                         else:
                                             input_var = f"layer_{prev_layer_name}_out[{input_idx}]"
 
-                                        # Max operation using bitwise OR (since we're working with binary values)
                                         code.append(f"\tlayer_{layer_name}_out[{output_idx}] |= {input_var};")
 
         return code
@@ -838,6 +868,11 @@ class CompiledLogicNet(torch.nn.Module):
                         code.append(f"\tmemcpy(flattened_output, layer_{prev_layer_type}_{prev_layer_idx}_out, "
                                    f"{prev_size} * sizeof({BITS_TO_DTYPE[self.num_bits]}));")
                 code.append("")
+            elif layer_type == 'groupsum':
+                # GroupSum slānis C kodā neko nedara (tas ir caurspīdīgs), 
+                # jo summēšanu veiks wrapperis.
+                pass
+
             elif layer_type == 'linear':
                 layer_a, layer_b, layer_op = self.linear_layers[layer_idx]
                 is_final = (linear_layer_counter == linear_layer_count - 1)
@@ -848,17 +883,31 @@ class CompiledLogicNet(torch.nn.Module):
             current_shape = output_shape
 
         # Handle case where we only have conv/pool layers (no linear layers)
-        if linear_layer_count == 0 and layer_info:
+        if layer_info:
             final_layer_type, final_layer_idx, _, final_size = layer_info[-1]
-            if final_layer_type in ['conv', 'pool']:
-                code.append(f"\t// Copy final layer output to result")
-                code.append(f"\tmemcpy(out, layer_{final_layer_type}_{final_layer_idx}_out, "
-                           f"{final_size} * sizeof({BITS_TO_DTYPE[self.num_bits]}));")
-            elif final_layer_type == 'flatten':
-                # Flatten is the final operation, copy from flattened_output to out
-                code.append(f"\t// Copy flattened output to result")
-                code.append(f"\tmemcpy(out, flattened_output, "
-                           f"{final_size} * sizeof({BITS_TO_DTYPE[self.num_bits]}));")
+            
+            # Ja beidzas ar GroupSum, mums jāiekopē FLATTEN buferis izejā
+            # Wrapperis paņems šos bitus un saskaitīs.
+            if final_layer_type == 'groupsum':
+                # Groupsum izejas izmērs ir final_size (piem. 2), bet mums vajag bitus (piem. 64)
+                # Tāpēc ņemam izmēru no flatten slāņa
+                flatten_size = None
+                for l_type, _, _, l_size in layer_info:
+                    if l_type == 'flatten':
+                        flatten_size = l_size
+                        break
+                
+                if flatten_size:
+                    code.append(f"\t// Copy flattened bits to output (for GroupSum processing)")
+                    code.append(f"\tmemcpy(out, flattened_output, {flatten_size} * sizeof({BITS_TO_DTYPE[self.num_bits]}));")
+
+            elif linear_layer_count == 0:
+                if final_layer_type in ['conv', 'pool']:
+                    code.append(f"\t// Copy final layer output to result")
+                    code.append(f"\tmemcpy(out, layer_{final_layer_type}_{final_layer_idx}_out, {final_size} * sizeof({BITS_TO_DTYPE[self.num_bits]}));")
+                elif final_layer_type == 'flatten':
+                    code.append(f"\t// Copy flattened output to result")
+                    code.append(f"\tmemcpy(out, flattened_output, {final_size} * sizeof({BITS_TO_DTYPE[self.num_bits]}));")
 
         code.append("}")
 
@@ -985,23 +1034,34 @@ void apply_logic_net(bool const *inp, {BITS_TO_DTYPE[32]} *out, size_t len) {{
     logic_net(inp, {logic_net_out_arg});
 """)
 
-        code.append(f"""
+        if self.groupsum_layers:
+            code.append(f"""
     //apply GroupSum
     for (size_t c = 0; c < {self.num_classes}; c++) {{
         {BITS_TO_DTYPE[32]} sum = 0;
+        // Mēs zinām, ka num_neurons_ll ir kopējais bitu skaits (64)
+        // Sadalām to uz klasēm
         for(size_t a = 0; a < {num_neurons_ll} / {self.num_classes}; a++) {{
             sum += out_temp[c * {num_neurons_ll} / {self.num_classes} + a];
         }}""")
 
-        if (self.beta!=0) or (self.tau!=1):
-                code.append(f"""
+            if (self.beta!=0) or (self.tau!=1):
+                    code.append(f"""
         out[c] = (sum + {self.beta}) / {self.tau};
     }}
 }}
 """)
-        else:
-                code.append(f"""
+            else:
+                    code.append(f"""
         out[c] = sum;
+    }}
+}}
+""")
+        else:
+            # Ja nav GroupSum, vienkārši kopējam rezultātu (cast to int)
+            code.append(f"""
+    for(size_t i=0; i<{num_neurons_ll}; ++i) {{
+        out[i] = (int)out_temp[i];
     }}
 }}
 """)
@@ -1039,6 +1099,14 @@ void apply_logic_net({inp_dtype} const *inp, {out_dtype} *out, size_t len) {{
 
     def _get_output_size(self) -> int:
         """Get the total output size."""
+        if self.groupsum_layers:
+            layer_info = self._calculate_layer_output_sizes_and_shapes()
+            # Mums vajag izmēru slānim PIRMS groupsum (t.i., Flatten slānim)
+            # layer_info struktūra: (type, idx, shape, size)
+            # Pēdējais ir groupsum, priekšpēdējais (-2) ir flatten
+            if len(layer_info) >= 2:
+                return layer_info[-2][3]
+
         if self.linear_layers:
             return len(self.linear_layers[-1][0])
         else:
@@ -1148,7 +1216,7 @@ void apply_logic_net({inp_dtype} const *inp, {out_dtype} *out, size_t len) {{
         Note: input_shape is required here since we're loading a pre-compiled library
         without access to the original model structure for inference.
         """
-        self = CompiledLogicNet(None, num_bits=num_bits)
+        self = CompiledLogicNet(None, input_shape, num_bits=num_bits)
         self.input_shape = input_shape
         self.num_classes = num_classes
 
